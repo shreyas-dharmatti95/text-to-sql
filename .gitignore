@@ -1,0 +1,11 @@
+data/
+outputs/
+.venv/
+__pycache__/
+.env
+bird_train_bundle/
+*.tar.gz
+*.log
+.dist/
+colab/colab_code.zip
+.DS_Store
