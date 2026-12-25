@@ -1,157 +1,278 @@
-# Schema ranker: level 1 of the text-to-SQL project
+# Learned schema pruning for text-to-SQL
 
-**Goal:** given a question and a database, rank every column by how likely the
-correct SQL needs it, so the LLM only sees the few relevant tables/columns.
+**Send an LLM only the database columns it needs, and keep its accuracy.** A LightGBM learning-to-rank
+model picks the relevant columns of an unseen database for each question. On the BIRD benchmark it cuts
+the prompt by **70%** for about **2 points** of SQL accuracy, and the same trade-off holds for two very
+different LLMs (gpt-4.1-mini and the open Qwen3-Coder-30B).
 
-This folder sets up the training (data, graded labels, candidate table, leakage-free
-folds) and builds features. No model is trained yet.
+![Accuracy vs prompt size for both models](images/level2_accuracy_vs_tokens.png)
 
-## Setup (once)
+## Results at a glance
 
-```bash
-cd "untitled folder 2"            # this folder
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-bash 00_download_bird.sh          # BIRD dev set → data/bird/
+All numbers are on BIRD dev (11 databases, 1,534 questions), which the ranker never saw in training.
+
+| | Result |
+|---|---|
+| **Column ranking (level 1)** | Our ranker puts every needed column in its top 10 for **84.9%** of questions, against 74.4% for BM25 (NDCG@10 0.882 vs 0.786) |
+| **Schema size** | At k = 15 the final schema covers every gold column for **88.9%** of questions with **17.8 columns** (35% of the database); BM25 needs 29.9 columns for the same coverage |
+| **Without hints** | Without BIRD's evidence hints (as with real users): 92.4% coverage at 30.5 columns vs 80.4% for BM25 |
+| **LLM accuracy (level 2)** | Our 15-column schema: **−1.8 / −2.2 points** of execution accuracy vs the full schema, with **70% fewer prompt tokens** (Qwen3-Coder / gpt-4.1-mini) |
+| **Where the loss comes from** | Only from the 11% of questions where the schema misses a column; when it covers them, accuracy matches the full schema |
+| **Ceiling** | A perfect schema (oracle) is **+8 points above** the full schema with 13% of the tokens |
+| **Model comparison** | Qwen3-Coder-30B-A3B beats gpt-4.1-mini by **+2.8 to +3.3 points** under every schema (p ≤ 0.012); Qwen with our pruned schema matches gpt-4.1-mini with the full schema |
+| **A negative result** | Adding sentence-embedding features to the ranker failed a test fixed in advance (+0.63 points of coverage, needed +1.0) |
+
+## The problem
+
+Text-to-SQL systems put the database schema into the LLM's prompt. Real databases have dozens to
+thousands of columns, so the schema dominates the prompt: in BIRD a full schema averages about 3,100
+tokens, against ~100 for the question. Long prompts cost money and latency, and irrelevant columns distract the
+model. **Schema pruning** (also called schema linking) keeps only the columns the query needs. The risk:
+drop one needed column and the LLM cannot write the right query.
+
+This project treats pruning as a **learning-to-rank** problem, measures it honestly (whole databases held
+out, one look at the test set), and then measures what it does to a real LLM's accuracy.
+
+## How it works
+
+```mermaid
+flowchart LR
+    Q["Question<br/>(+ evidence hint)"] --> F
+    DB[("Database<br/>~76 columns")] --> F
+    subgraph L1["Level 1: schema ranker"]
+        F["58 features per column<br/>BM25 · value matches · table context · answer type"] --> R["LightGBM LambdaRank<br/>trained on BIRD train"]
+        R --> K["top-k columns<br/>+ foreign-key join paths + primary keys"]
+    end
+    K --> P["Prompt: CREATE TABLE statements<br/>for the kept columns"]
+    subgraph L2["Level 2: does it help an LLM?"]
+        P --> LLM["Frozen LLM<br/>gpt-4.1-mini / Qwen3-Coder"]
+        LLM --> SQL["SQL"] --> EX["Run on SQLite,<br/>compare with the gold result"]
+    end
 ```
 
-If the download link fails, get the dev set from https://bird-bench.github.io
-and unzip it anywhere inside `data/bird/` (also unzip `dev_databases.zip` inside it).
+**Data.** [BIRD](https://bird-bench.github.io): 9,428 training questions over 69 databases, and 1,534 dev
+questions over 11 *different* databases. Each question has a gold SQL query and usually an "evidence"
+hint written by annotators.
 
-## Run the steps in order
+**Labels.** The gold SQL is parsed with `sqlglot` (aliases, subqueries, quoted names) to find which columns
+it uses, and how: filter, display, sort, group, join key or `COUNT`. Content columns (filter, display, sort,
+group) get label 2, join-only columns label 1, the rest 0.
 
-| Step | Command | What you'll see |
-|---|---|---|
-| 1 | `python 01_explore_questions.py` | Real questions, evidence hints and gold SQL; how complex the SQL is |
-| 2 | `python 02_explore_schemas.py` | Every database's size, one full schema with descriptions, real rows, the foreign-key graph |
-| 3 | `python 03_extract_labels.py --show 8` | Gold SQL → which tables/columns it uses (the **labels**) and each column's **role** (filter / display / sort / group / join / COUNT), with a resolution trace for each example |
-| 4 | `python 04_build_candidates.py` | One row per (question, column), grouped by question; the random-ranking baseline |
-| 5 | `python 05_make_splits.py` | Why random splits leak; database-grouped folds; the exact (X, y, group) arrays LightGBM will get |
-| 6 | `python 06_features_bm25.py --qid 89` | Tokenizer stage by stage, column documents, a BM25 walkthrough with per-word scores, BM25 as a ranker vs random, what BM25 can't see |
-| 7 | `python 07_features_values.py --qid 895` | What values each column holds, question phrases/quotes/numbers, which columns light up and why, feature lift, BM25 blind spot coverage, noisy matches |
-| 8 | `python 08_features_table.py --qid 89` | Why join keys are invisible to steps 6–7, tables ranked by their best column, key partners and "both ends relevant", finding join keys and gold tables, correlation of all 42 features |
-| 8b | `python 08b_features_answer.py --qid 874` | What the question asks for (who / when / how many / highest / average), which columns are name-, date- or number-like, and the combined answer-type features; how much more often they fire on gold display/sort/count columns |
-| 9 | `python 09_train_ranker.py --qid 89` | Trains LightGBM LambdaRank (and a pointwise classifier) with 5-fold CV by database + inner early stopping; per-fold table, learning curves, BM25 vs model ranking for one question, feature importance |
-| 10 | `python 10_evaluate.py` | Model vs baselines: coverage curves, k needed for 80/90/95% coverage, paired bootstrap CIs (by question and by database), McNemar test, per-database results, fixed/broken questions, table coverage |
-| 11 | `python 11_ablations.py` | Retrains without each feature group and without evidence (builds `_noev` features automatically); Δ vs full model with bootstrap CIs; how much the hint matters per database (~2–3 min) |
-| 12 | `python 12_seed_stability.py` | Retrains with 5 seeds: noise level (±) of every metric, and whether a seed ensemble helps (~2 min) |
-| 13 | `python 13_schema_fill.py --qid 89` | Ranked columns → final schema (top-k + foreign-key path fill + primary keys); final coverage vs schema size; chooses k; coverage by column role and per database (micro vs macro); saves the schema per question |
-| 14 | `python 14_error_analysis.py` | Every gold column the final schema misses, with an automatic cause; per-database breakdown; exports a CSV for hand-labelling |
-| 15 | `python 15_test_on_dev.py` | **The honest test** (needs the BIRD train bundle): trains on all train databases, picks trees and k on train only, scores dev once; ranking vs BM25 with CIs, final schema coverage, per role and database, learning curve vs number of training databases (~15 min; `--skip-curve` for ~2 min) |
+**Features** (58 per question × column):
 
-- Plots are saved to `outputs/figures/`. Add `SHOW=1` in front of a command to also pop them up.
-- Tables are saved to `outputs/data/` (`labels_dev.parquet`, `candidates_dev.parquet`, `folds_dev.parquet`).
-- Every script takes `--split dev` (default) or `--split train`.
-- `--no-evidence` (steps 06–10, including 08b) pretends BIRD's evidence hints don't exist, as with real users;
-  outputs get a `_noev` suffix, e.g. `python 09_train_ranker.py --no-evidence`.
-- `python 02_explore_schemas.py --db california_schools` prints a specific database.
-- `python show_question.py --qid 89` shows every row (all columns) of one question and saves
-  `outputs/data/question_89_dev.csv`.
+| Group | Examples |
+|---|---|
+| BM25 | question / evidence / both vs the column's name and description, with ranks and z-scores within the question |
+| Values | does a word, number or quoted string in the question appear among the column's actual values |
+| Table context | the best score in the column's table, foreign-key partners, "both ends of this join look relevant" |
+| Answer type | the question asks who / when / how many / highest; the column looks like a name, date or number |
+| Keys | primary key, foreign key |
 
-## Level 2: does the smaller schema help an LLM write correct SQL?
+**Model.** LightGBM LambdaRank, one query group per question. Every split holds out *whole databases*, so
+the model is always scored on databases it has never seen; trees and k are chosen on train only. The top-k
+columns are then completed with the foreign-key paths that join their tables, plus primary keys.
 
-A frozen LLM writes SQL for every dev question under 5 schema conditions (full, ours, ours + 5 columns,
-BM25 at equal coverage, oracle). Execution accuracy is compared with paired tests. Questions from 2 dev
-databases are kept for prompt development; the other 9 are the test set.
+## Level 1: ranking columns of unseen databases
 
-| Step | Command | What it does |
-|---|---|---|
-| 16 | `python 16_build_prompts.py` | Writes every prompt (5 conditions × 1,534 questions), shows two side by side, estimates tokens and cost |
-| 17 | `python 17_generate_sql.py --provider azure --set promptdev` | Calls the LLM (cached, rate-limited, resumable). Sets: `promptdev`, `test`, `noise`. `--limit 20` for a smoke test |
-| 18 | `python 18_execute_and_score.py --provider azure --set promptdev` | Runs predicted and gold SQL on SQLite, BIRD-style set comparison, failure categories |
-| 19 | `python 19_analysis.py --provider azure` | EX with CIs by database, McNemar pairs, coverage split, difficulty, database, failures, cost, noise |
+![Column ranking: our ranker vs BM25 vs random](images/level1_ranking.png)
 
-Setup: `pip install -r requirements.txt`, and a `.env` in the project folder (never committed):
+| BIRD dev, trained on BIRD train | NDCG@10 | All content columns in top 5 | in top 10 | in top 20 | k for 90% of questions |
+|---|---|---|---|---|---|
+| Random | 0.152 | 2.1% | 10.7% | 20.9% | 102 |
+| BM25 (question + hint) | 0.786 | 55.9% | 74.4% | 85.5% | 30 |
+| **Our ranker** | **0.882** | **66.8%** | **84.9%** | **93.5%** | **15** |
+
+The final schema adds join paths, so the right measure is coverage of *every* gold column against the
+number of columns sent:
+
+![Final schema size vs coverage](images/level1_final_schema.png)
+
+| Final schema | k | Questions with every gold column | Columns shown | Share of database |
+|---|---|---|---|---|
+| **Our ranker** (k chosen on train) | 15 | **88.9%** | **17.8** | 35% |
+| BM25 at its own train-chosen k | 25 | 88.9% | 29.9 | 53% |
+| BM25 at our k | 15 | 82.5% | 21.8 | 41% |
+| Our ranker, **no evidence hints** | 30 | **92.4%** | 30.5 | 55% |
+| BM25, no evidence hints | 30 | 80.4% | 32.8 | 57% |
+
+Retraining with 5 random seeds moves NDCG@10 by a standard deviation of 0.0006 and FullCov@10 by
+0.3 points, so the gaps above are far larger than training noise.
+
+## Level 2: what pruning does to an LLM's accuracy
+
+Every dev question is sent to a frozen LLM under five schemas. The prompt wording, model and settings are
+fixed; only the schema changes. Accuracy is **execution accuracy (EX)**: the predicted SQL returns the same
+rows as the gold SQL.
+
+| Schema in the prompt | What it is |
+|---|---|
+| full | every column of the database (the usual default) |
+| ours, k = 15 | our ranker's top 15 + join paths + primary keys |
+| ours, k = 20 | the same with 5 more columns |
+| BM25 | BM25's top 25 + join paths (about the same coverage as ours, more columns) |
+| oracle | exactly the gold columns + join paths (perfect selection; an upper bound) |
+
+The prompt (CREATE TABLE statements with a short comment per column) was developed on 2 of the 11 dev
+databases and then frozen before the other 9 were run.
+
+| Schema | Qwen3-Coder: prompt tokens (% of full) | Qwen3-Coder: EX (Δ vs full) | gpt-4.1-mini: prompt tokens (% of full) | gpt-4.1-mini: EX (Δ vs full) | Qwen − gpt (95% CI, p) |
+|---|---|---|---|---|---|
+| full | 3,423 (100%) | 62.8% | 3,131 (100%) | 60.0% | +2.8 (+0.7 to +5.0, 0.012) |
+| **ours, k = 15** | **1,012 (30%)** | **61.0% (−1.8)** | **931 (30%)** | **57.8% (−2.2)** | +3.2 (+1.2 to +5.2, 0.002) |
+| ours, k = 20 | 1,212 (35%) | 62.0% (−0.8) | 1,115 (36%) | 58.8% (−1.2) | +3.2 (+1.2 to +5.3, 0.003) |
+| BM25 | 1,553 (45%) | 60.6% (−2.2) | 1,426 (46%) | 57.5% (−2.5) | +3.1 (+1.2 to +5.1, 0.002) |
+| oracle | 453 (13%) | 71.2% (+8.4) | 424 (14%) | 67.9% (+7.9) | +3.3 (+1.2 to +5.1, 0.001) |
+
+*BIRD dev, 1,534 questions, the same prompts for both models. Prompt tokens are each model's own count
+(Qwen's tokenizer counts the same text as ~9% more). Both models answer in ~50 output tokens. On the 9
+held-out databases, ours − full is −2.2 points for Qwen (95% CI −3.8 to −0.3, p = 0.03) and −2.3 for
+gpt-4.1-mini (CI −4.0 to −0.7, p = 0.01).*
+
+![Accuracy on covered vs missed questions](images/level2_coverage_split.png)
+
+### What the results show
+
+1. **Pruning is a general cost lever.** Two very different models (a closed GPT model and an open
+   mixture-of-experts model) show the same trade-off: 30% of the tokens costs about 2 points, 35% about 1.
+2. **Missed columns cause the loss, not the shorter prompt.** When the 15-column schema holds every gold
+   column, both models do as well as with the full schema. On the questions where it misses one, both
+   mostly fail. Each point of coverage is worth roughly 0.45 points of accuracy, so better recall at
+   level 1 is the lever.
+3. **A precise schema beats the full schema.** The oracle is ~8 points *above* the full schema with 13% of
+   the tokens: irrelevant columns distract the model. Better selection can go above the full schema, not
+   only close to it.
+4. **The learned ranker beats BM25 on both models**: higher accuracy with fewer tokens.
+5. **A better model and pruning trade against each other.** Qwen with our 15-column schema (1,012 tokens,
+   61.0%) matches gpt-4.1-mini with the full schema (3,131 tokens, 60.0%; +1.0, CI −1.1 to +3.1).
+6. **The best k depends on how you pay.** Per-token APIs save linearly (k = 20 is the safe default, k = 15
+   the cheap one); a self-hosted GPU is billed per hour, so shorter prompts save only through throughput.
+
+## A negative result: embedding features
+
+Would meaning-based matching help where BM25's word matching fails ("female" vs a `gender` column)?
+Each column and question was embedded with `BAAI/bge-small-en-v1.5`, adding 12 features. The rule was
+written **before** running: improved only if final-schema coverage at k = 15 on BIRD train (out-of-fold)
+gains at least 1.0 point *and* its 95% interval by database is above 0.
+
+![Embedding features: coverage gain by k](images/embedding_ablation.png)
+
+| Measure | 58 features | + 12 embedding features | Change |
+|---|---|---|---|
+| Coverage at k = 15, train out-of-fold (9,428 questions) | 91.1% | 91.8% | +0.63 (95% CI by database −0.15 to +1.46) |
+| Coverage at k = 15, dev, scored once (1,534 questions) | 88.9% | 89.6% | +0.72 (95% CI −0.1 to +1.7) |
+
+**Verdict: no improvement.** The gain is real per question (164 rescued vs 105 lost, McNemar p = 0.0004)
+but too small and too uneven across databases. Embeddings alone rank worse than BM25 (FullCov@10 0.59 vs
+0.78), and 93% of training questions carry a hint that already names the column. The gain is larger at
+small k, but k = 15 was fixed in advance. The features are kept out of the main pipeline.
+
+## Limitations
+
+- One benchmark (BIRD dev, 11 databases): intervals computed by database are wide.
+- One run per model; run-to-run noise was measured for gpt-4.1-mini only (sd 0.4 points).
+- The prompt wording was developed with gpt-4.1-mini, which if anything favours it.
+- The ranker uses BIRD's column descriptions and evidence hints when available; the no-hint result above
+  is the realistic setting for most real users.
+
+## Future work
+
+- **Cross-encoder for better recall**: fine-tune a small encoder that reads the question and one column
+  together, and stack its out-of-fold score into the ranker.
+- **Decoder schema linker**: a small LLM reads the question and the whole schema and scores every column
+  in one pass, with a probability threshold instead of a fixed k.
+- **Routing**: predict when the pruned schema misses a column and send those questions with the full schema.
+
+## Reproducing
+
+### Setup
+
+```bash
+git clone https://github.com/<you>/text-to-sql && cd text-to-sql
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+bash 00_download_bird.sh               # BIRD dev → data/bird/
+```
+
+If the download link fails, get the dev set from https://bird-bench.github.io and unzip it anywhere inside
+`data/bird/` (also unzip `dev_databases.zip` inside it). **macOS:** if `import lightgbm` fails with a
+`libomp` error, run `brew install libomp`.
+
+**BIRD train** is ~40 GB of SQLite. The pipeline only needs each column's distinct values plus small JSON
+files, so `colab/colab_export_train.ipynb` builds a small bundle on Google Colab (CPU): run all cells,
+upload `colab/colab_code.zip` when asked (rebuild it with
+`cd colab && zip -j colab_code.zip ../config.py ../common.py ../text_features.py ../value_index.py ../export_train_bundle.py`),
+download `bird_train_bundle.tar.gz` and extract it into the project folder. On a cluster:
+`python export_train_bundle.py --out ~/bird_bundle`.
+
+**LLM access** (level 2): a `.env` file in the project folder (never committed):
 ```
 AZURE_OPENAI_BASE_URL=https://<resource>.services.ai.azure.com/openai/v1/
 AZURE_OPENAI_API_KEY=...
 AZURE_OPENAI_DEPLOYMENT=gpt-4.1-mini
 ```
-Free pipeline checks first: `--provider gold` must give 100% EX; `--provider gold-if-covered` must give
-EX = schema coverage. Other providers: `ollama` (local, e.g. `--model qwen2.5-coder:7b`), `openai_compat`.
+Other providers: `--provider ollama` (local, e.g. `--model qwen2.5-coder:7b`) or `openai_compat`
+(OpenRouter and similar). Every answer is cached on disk, so re-running never pays twice. Free pipeline
+checks first: `--provider gold` must give 100% EX; `--provider gold-if-covered` must give EX = coverage.
 
-## Level 1 extension: embedding features (no LLM calls)
+### Commands
 
-Does meaning-based matching (a sentence-embedding model) add anything to BM25 and value hits?
-The decision rule is fixed in advance and printed first by step 21: the final schema at k = 15 must
-cover at least +1.0 point more train questions (out-of-fold), with the 95% interval by database
-above 0. Dev is scored once afterwards as a check.
+```bash
+# Level 1 on dev: design, cross-validation, ablations, seed stability, error analysis
+for s in 03_extract_labels 04_build_candidates 05_make_splits 06_features_bm25 07_features_values 08_features_table 08b_features_answer 09_train_ranker 10_evaluate 11_ablations 12_seed_stability 13_schema_fill 14_error_analysis; do python $s.py || break; done
 
-Install once: `pip install sentence-transformers` (downloads BAAI/bge-small-en-v1.5, ~130 MB, on the first run).
+# Level 1 on train, then the held-out test (add --no-evidence to 06–09 and 15 for the no-hint run)
+for s in 03_extract_labels 04_build_candidates 05_make_splits 06_features_bm25 07_features_values 08_features_table 08b_features_answer 09_train_ranker; do python $s.py --split train || break; done && python 15_test_on_dev.py
 
-| Step | Command | What it does |
-|---|---|---|
-| 20 | `python 20_embed_features.py --split train` then `python 20_embed_features.py` | Embeds every column (readable names, descriptions, 3 example values) and every question; 12 features (cosines, ranks, z-scores, table-level); embeddings alone vs BM25; which BM25-blind columns they find. Saves `emb_feat_<tag>.parquet`, not `feat_*`, so steps 09–15 stay unchanged |
-| 21 | `python 21_embed_compare.py` | Baseline (58 features) vs + embeddings, same folds and settings; primary test with the verdict; ranking metrics; coverage vs size; feature use; per database; dev once (~15–20 min) |
+# Embedding features (pip install sentence-transformers), rule fixed in advance
+python 20_embed_features.py --split train && python 20_embed_features.py && python 21_embed_compare.py
 
-## Second model and model comparison (step 26)
+# Level 2 with gpt-4.1-mini
+python 16_build_prompts.py
+for set in promptdev test; do python 17_generate_sql.py --provider azure --set $set --yes && python 18_execute_and_score.py --provider azure --set $set; done
+python 19_analysis.py --provider azure
 
-The same level-2 prompts with another model, then every model side by side on the same questions.
-`llm_client.py` handles reasoning models (GPT-5.x / 6.x, o-series: no temperature, `reasoning_effort`,
-detected from the deployment name) and self-hosted Foundry managed-compute models (billed per GPU-hour;
-`AZURE_OPENAI_WORKERS` sets parallel requests). Answers are cached, so re-running never pays twice.
-
-Qwen3-Coder-30B-A3B-Instruct-FP8 on Foundry managed compute (1 × H100), all 11 dev databases:
-```
+# Second model: Qwen3-Coder on Azure Foundry managed compute (1 × H100; delete the deployment after step 17)
 export AZURE_OPENAI_WORKERS=48 AZURE_OPENAI_RPM=10000 AZURE_OPENAI_TPM=50000000
 M=qwen--qwen3-coder-30b-a3b-instruct-fp8
-python 17_generate_sql.py --provider azure --model $M --set promptdev --yes && python 17_generate_sql.py --provider azure --model $M --set test --yes
-# delete the deployment now (it bills per hour); scoring is local:
-python 18_execute_and_score.py --provider azure --model $M --set promptdev && python 18_execute_and_score.py --provider azure --model $M --set test && python 19_analysis.py --provider azure --model $M
+for set in promptdev test; do python 17_generate_sql.py --provider azure --model $M --set $set --yes; done
+for set in promptdev test; do python 18_execute_and_score.py --provider azure --model $M --set $set; done
+python 19_analysis.py --provider azure --model $M && python 26_compare_models.py
+
+# The charts in this README
+python make_readme_figures.py
 ```
 
-| Step | Command | What it does |
+Every script prints its tables and explanations as it runs and saves plots to `outputs/figures/` (add
+`SHOW=1` in front to pop them up) and tables to `outputs/data/`. Scripts take `--split dev` (default) or
+`--split train`; `--no-evidence` ignores BIRD's hints and tags outputs `_noev`.
+
+### What each step does
+
+| Step | Script | What it does |
 |---|---|---|
-| 26 | `python 26_compare_models.py` | Every model × schema on the same questions: accuracy, tokens, real cost; model vs model paired (bootstrap CI, McNemar); accuracy–cost figure |
+| 00–02 | `00_download_bird.sh`, `01_explore_questions.py`, `02_explore_schemas.py` | Download BIRD; look at questions, hints, gold SQL, schemas and real rows |
+| 03 | `03_extract_labels.py` | Gold SQL → gold columns and their roles (the labels) |
+| 04–05 | `04_build_candidates.py`, `05_make_splits.py` | One row per (question, column); folds that hold out whole databases |
+| 06–08b | `06_features_bm25.py`, `07_features_values.py`, `08_features_table.py`, `08b_features_answer.py` | The four feature groups |
+| 09–10 | `09_train_ranker.py`, `10_evaluate.py` | LambdaRank with cross-validation; coverage curves, paired bootstrap CIs, McNemar |
+| 11–12 | `11_ablations.py`, `12_seed_stability.py` | Feature-group and no-hint ablations; noise from random seeds |
+| 13–14 | `13_schema_fill.py`, `14_error_analysis.py` | Ranked columns → final schema; every missed column with its cause |
+| 15 | `15_test_on_dev.py` | **The held-out test**: train on BIRD train, choose trees and k on train, score dev once |
+| 16–19 | `16_build_prompts.py`, `17_generate_sql.py`, `18_execute_and_score.py`, `19_analysis.py` | Level 2: prompts, LLM calls (cached, rate-limited), execution scoring, analysis with CIs |
+| 20–21 | `20_embed_features.py`, `21_embed_compare.py` | Embedding features and their test with the rule fixed in advance |
+| 26 | `26_compare_models.py` | Every model × schema on the same questions: accuracy, tokens, cost, paired tests |
 
-## Future work: routing
-
-Not part of the project for now. Idea: before calling the LLM, predict whether the pruned schema
-misses a gold column and send those questions with the full schema instead.
-
-## BIRD train (the honest test)
-
-BIRD train is ~40 GB of SQLite, too big for a laptop. The pipeline only needs each column's
-values (step 07's cache) plus small JSON/CSV files, so a Colab notebook builds a small bundle:
-
-1. Open `colab/colab_export_train.ipynb` in Google Colab (File → Upload notebook), CPU runtime.
-2. Run all cells. When asked, upload `colab/colab_code.zip` (if you change `common.py`,
-   `value_index.py` or `text_features.py`, rebuild it: `cd colab && zip -j colab_code.zip ../config.py ../common.py ../text_features.py ../value_index.py ../export_train_bundle.py`).
-3. Download `bird_train_bundle.tar.gz` from Drive → `text-to-sql-train`, then
-   `tar xzf ~/Downloads/bird_train_bundle.tar.gz -C ~/Desktop/text-to-sql`
-4. Run the steps on train, then the test:
-   ```bash
-   for s in 03_extract_labels 04_build_candidates 05_make_splits 06_features_bm25 07_features_values 08_features_table 08b_features_answer 09_train_ranker; do python $s.py --split train || break; done && python 15_test_on_dev.py
-   ```
-   Run the steps with `--split train`. Don't use `07 --rebuild-values` on train (no SQLite files locally).
-
-On the IISc cluster instead: `python export_train_bundle.py --out ~/bird_bundle`.
-
-## Files
+### Code layout
 
 ```
 config.py               paths and settings
-common.py               loaders (questions, schemas, descriptions), pretty printing, metrics
-                        (evaluate_ranking: FullCov@k / Recall@k for any score column)
-text_features.py        tokenizer, column documents, BM25 (with per-word explain)
-value_index.py          distinct values per column (cached), phrase/quote/number matching
-ranker.py               the cross-validated LightGBM training loop (shared by steps 09, 11, 12)
-schema_select.py        FK graph, shortest join paths, select_schema(): ranked columns → final schema
-00_download_bird.sh     download + unzip BIRD
-01–05_*.py              one script per section, run in order
+common.py               loaders (questions, schemas, descriptions), printing, ranking metrics
+text_features.py        tokenizer, column documents, BM25
+value_index.py          distinct values per column (cached), phrase / quote / number matching
+ranker.py               cross-validated LightGBM training (shared by steps 09, 11, 12, 15, 21)
+schema_select.py        foreign-key graph and join paths: ranked columns → final schema
+llm_client.py           LLM providers, disk cache, rate limits, retries, reasoning-model settings, prices
+make_readme_figures.py  the charts in this README
+show_question.py        every candidate row of one question, for debugging
+export_train_bundle.py  builds the small BIRD-train bundle (Colab / cluster)
 ```
-
-## What comes next
-
-1. Hand-label ~50 rows of `outputs/data/errors_dev.csv` (column `manual_label`) to decide the next feature
-2. Download BIRD **train** (`bash 00_download_bird.sh train`, or build it on Colab/cluster); tune with CV
-   on train, train one final model, evaluate once on dev
-3. Level 2: plug the selected schema into an LLM and compare SQL execution accuracy vs the full schema
-
-Each feature script saves `outputs/data/feat_*_<split>.parquet`; steps 05 and 09 merge them automatically.
-
-The first run of step 7 reads every SQLite database (the two biggest take the longest) and
-caches the values in `outputs/data/values_<split>.pkl`. Use `--rebuild-values` to refresh it.
-
-**macOS:** if `import lightgbm` fails with a `libomp` error, run `brew install libomp`.
