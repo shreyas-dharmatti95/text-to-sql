@@ -187,7 +187,7 @@ small k, but k = 15 was fixed in advance. The features are kept out of the main 
 ### Setup
 
 ```bash
-git clone https://github.com/<you>/text-to-sql && cd text-to-sql
+git clone https://github.com/shreyas-dharmatti95/text-to-sql && cd text-to-sql
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 bash 00_download_bird.sh               # BIRD dev → data/bird/
