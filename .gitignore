@@ -10,3 +10,5 @@ bird_train_bundle/
 colab/colab_code.zip
 .DS_Store
 CLAUDE.md
+schema-pruner/
+sft_results.zip

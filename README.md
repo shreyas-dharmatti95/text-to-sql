@@ -3,7 +3,9 @@
 **Send an LLM only the database columns it needs, and keep its accuracy.** A LightGBM learning-to-rank
 model picks the relevant columns of an unseen database for each question. On the BIRD benchmark it cuts
 the prompt by **70%** for about **2 points** of SQL accuracy, and the same trade-off holds for two very
-different LLMs (gpt-4.1-mini and the open Qwen3-Coder-30B).
+different LLMs (gpt-4.1-mini and the open Qwen3-Coder-30B). A small open model (Qwen2.5-Coder-1.5B)
+fine-tuned with LoRA on free Kaggle GPUs goes from **27% to 46%** accuracy with the pruned schema, and for
+that model pruning actually *helps*.
 
 ![Accuracy vs prompt size for both models](images/level2_accuracy_vs_tokens.png)
 
@@ -20,6 +22,8 @@ All numbers are on BIRD dev (11 databases, 1,534 questions), which the ranker ne
 | **Where the loss comes from** | Only from the 11% of questions where the schema misses a column; when it covers them, accuracy matches the full schema |
 | **Ceiling** | A perfect schema (oracle) is **+8 points above** the full schema with 13% of the tokens |
 | **Model comparison** | Qwen3-Coder-30B-A3B beats gpt-4.1-mini by **+2.8 to +3.3 points** under every schema (p ≤ 0.012); Qwen with our pruned schema matches gpt-4.1-mini with the full schema |
+| **Fine-tuning a small model** | LoRA on Qwen2.5-Coder-1.5B (2 × T4, 2.7 h): execution accuracy **26.1 → 43.8%** with the full schema and **27.1 → 45.6%** with ours; for this model the pruned schema beats the full one (+1.8) |
+| **Where the ranker still misses** | 63% of missed questions lack a single column, 60% of missed columns rank just past k (16–30), and most missed join keys are not declared as foreign keys |
 | **A negative result** | Adding sentence-embedding features to the ranker failed a test fixed in advance (+0.63 points of coverage, needed +1.0) |
 
 ## The problem
@@ -45,7 +49,7 @@ flowchart LR
     end
     K --> P["Prompt: CREATE TABLE statements<br/>for the kept columns"]
     subgraph L2["Level 2: does it help an LLM?"]
-        P --> LLM["Frozen LLM<br/>gpt-4.1-mini / Qwen3-Coder"]
+        P --> LLM["LLM<br/>gpt-4.1-mini / Qwen3-Coder (frozen)<br/>or Qwen2.5-Coder-1.5B + LoRA"]
         LLM --> SQL["SQL"] --> EX["Run on SQLite,<br/>compare with the gold result"]
     end
 ```
@@ -147,6 +151,83 @@ gpt-4.1-mini (CI −4.0 to −0.7, p = 0.01).*
 6. **The best k depends on how you pay.** Per-token APIs save linearly (k = 20 is the safe default, k = 15
    the cheap one); a self-hosted GPU is billed per hour, so shorter prompts save only through throughput.
 
+## Level 2b: fine-tuning a small open model
+
+Can a 1.5B model, small enough for a laptop, learn to write BIRD SQL from our pruned schemas? Qwen2.5-Coder-1.5B-Instruct
+was fine-tuned with LoRA on BIRD train on Kaggle's free GPUs, then scored on the same 7,670 dev prompts as the API
+models, with the same scripts (steps 18, 19, 26).
+
+| | Setup |
+|---|---|
+| **Training data** (step 27) | One example per BIRD train question, in exactly the step-16 prompt format: **70% pruned** schema (our ranker's *out-of-fold* scores, k = 15 + join paths, so ~9% of prompts miss a needed column, as at test time) and **30% full** schema. 322 gold queries that use columns the schema doesn't have were dropped (306 of them from `retail_world`). 8,574 training examples on 64 databases, 532 validation examples on 5 held-out databases, 11.8M tokens |
+| **Model** (step 28) | LoRA rank 16 (α = 32) on every attention and MLP projection: 18.5M trainable parameters (1.18%). Loss only on the SQL tokens, with logits computed only at those positions (saves ~3 GB at 6k-token prompts). fp16, gradient checkpointing, 2 × T4 with one process per GPU, 32 examples per step, learning rate 2e-4 (cosine), 1 epoch = 268 steps in **160 minutes** |
+| **Generation** (step 29) | Greedy decoding, at most 400 new tokens, as for the API models; ~52 minutes per model for all 7,670 prompts on 2 × T4. The base model was run on the same prompts, so the comparison isolates what fine-tuning adds |
+
+![Fine-tuning loss](images/finetune_loss.png)
+
+Validation loss on held-out databases fell from 0.209 to 0.158 by step 100 and was flat after step 200 (0.154 → 0.155),
+so one epoch was enough and there is no sign of overfitting to the training databases.
+
+![Execution accuracy of four models under three schemas](images/finetune_accuracy.png)
+
+| Schema | Prompt tokens (Qwen) | Qwen2.5-Coder-1.5B base | **Qwen2.5-Coder-1.5B + LoRA** | gpt-4.1-mini | Qwen3-Coder-30B |
+|---|---|---|---|---|---|
+| full | 3,423 | 26.1% | **43.8%** | 60.0% | 62.8% |
+| **ours, k = 15** | **1,012** | 27.1% | **45.6%** | 57.8% | 61.0% |
+| ours, k = 20 | 1,212 | 27.6% | **44.1%** | 58.8% | 62.0% |
+| BM25 | 1,553 | 27.1% | **42.8%** | 57.5% | 60.6% |
+| oracle | 453 | 34.7% | **53.7%** | 67.9% | 71.2% |
+
+*BIRD dev, 1,534 questions. The two 1.5B models use Qwen's tokenizer, like Qwen3-Coder.*
+
+| Paired comparison (same questions) | Δ EX | 95% CI (bootstrap by database) | p (McNemar) |
+|---|---|---|---|
+| LoRA − base, full schema | **+17.7** | +12.6 to +21.9 | < 10⁻⁴³ |
+| LoRA − base, ours | **+18.6** | +13.8 to +22.8 | < 10⁻⁴⁴ |
+| LoRA − gpt-4.1-mini, ours | −12.2 | −20.7 to −5.7 | < 10⁻¹⁷ |
+| LoRA model: ours − full | **+1.8** | −0.3 to +4.4 | 0.044 |
+| base model: ours − full | +0.9 | −0.3 to +2.1 | 0.34 |
+
+### What fine-tuning shows
+
+1. **It mostly teaches grounding.** The base model's most common error is a column that doesn't exist (39% of its
+   answers). After fine-tuning that falls to 18% with our schema and 22% with the full one, while queries that run
+   but return the wrong rows stay about the same (24–29%). gpt-4.1-mini invents a column about 1% of the time, which
+   is most of the remaining gap.
+2. **For a small model, pruning helps instead of costing accuracy.** On questions where our schema keeps every gold
+   column, the fine-tuned model gains 3.0 points from the shorter schema (46.0 → 49.0; gpt-4.1-mini: +0.5). Where a
+   column is missing it loses 7.7 points (25.9 → 18.2; gpt-4.1-mini: −24.1), because it often failed those
+   questions anyway. Net: +1.8 points with 70% fewer tokens (borderline: McNemar p = 0.044, but the
+   database-level interval includes 0).
+3. **Retrieval is still worth improving for small models.** With the oracle schema the fine-tuned model reaches
+   53.7%, 8 points above our schema, so better level-1 recall would help it as much as it helps the API models.
+4. **The gap to API models is 12–15 points**, from a model that trains in under 3 hours on free GPUs and runs
+   locally.
+
+## Where the ranker still misses (step 30)
+
+At k = 15 the final schema misses a needed column for 8.9% of BIRD train questions (out-of-fold scores, so nothing
+here is tuned on dev; dev looks the same at 11.1%). The kind of miss decides the fix:
+
+| Finding (train, out-of-fold) | Number |
+|---|---|
+| Missed questions that lack only **one** column | 63% |
+| Missed columns ranked **16–20** / within **30** | 33% / 60% |
+| Join keys among the missed columns | 45% |
+| Missed join keys (table already in the schema) that are **declared foreign keys** | only 13%: BIRD joins on undeclared keys the join-path fill can't see |
+| Missed content columns with **no word, name or value** in common with the question | 23% (vs 0.6% of covered columns) |
+| Miss rate for questions needing 7+ columns / databases with 100+ columns | 25% / 26% |
+
+| Kind of miss | Fix | Share of missed questions | Coverage points if all fixed |
+|---|---|---|---|
+| every missing column ranks ≤ 30 | adaptive k per question | 57% | +5.1 |
+| a column of a table already in the schema | second-pass (stacking) features | 54% | +4.8 |
+| only join keys missing | infer undeclared foreign keys | 33% | +2.9 |
+| a column with no lexical link to the question | cross-encoder / LLM linker | 33% | +2.9 |
+| a whole table missing | table-level features | 29% | +2.5 |
+
+*A question can be in several rows; the last column is an upper bound per fix.*
+
 ## A negative result: embedding features
 
 Would meaning-based matching help where BM25's word matching fails ("female" vs a `gender` column)?
@@ -173,13 +254,21 @@ small k, but k = 15 was fixed in advance. The features are kept out of the main 
 - The prompt wording was developed with gpt-4.1-mini, which if anything favours it.
 - The ranker uses BIRD's column descriptions and evidence hints when available; the no-hint result above
   is the realistic setting for most real users.
+- The fine-tuned model is one run of one epoch with one seed, trained on BIRD train's schemas only.
 
 ## Future work
 
-- **Cross-encoder for better recall**: fine-tune a small encoder that reads the question and one column
-  together, and stack its out-of-fold score into the ranker.
-- **Decoder schema linker**: a small LLM reads the question and the whole schema and scores every column
-  in one pass, with a probability threshold instead of a fixed k.
+Level 1, guided by the miss analysis:
+- **Adaptive k**: choose k per question (score gaps, quantile regression on the needed rank, conformal
+  calibration) instead of one k for all.
+- **Infer undeclared foreign keys** (same-named id columns) so the join-path fill can add them.
+- **Second-pass features**: rank within table, gap to the table's best column, neighbour of a top column.
+- **Cross-encoder** or a **decoder schema linker** for columns linked to the question only by meaning.
+
+Level 2:
+- **A larger fine-tuned model**: Qwen2.5-Coder-7B with QLoRA fits the same 2 × T4.
+- **Execution feedback**: reinforcement learning (e.g. GRPO) rewarding SQL that returns the gold rows, or
+  execution-guided decoding (sample several queries, drop the ones that fail, vote).
 - **Routing**: predict when the pruned schema misses a column and send those questions with the full schema.
 
 ## Reproducing
@@ -238,6 +327,16 @@ for set in promptdev test; do python 17_generate_sql.py --provider azure --model
 for set in promptdev test; do python 18_execute_and_score.py --provider azure --model $M --set $set; done
 python 19_analysis.py --provider azure --model $M && python 26_compare_models.py
 
+# Fine-tuning (steps 27-29): build the data on the Mac, train and generate on Kaggle (2 x T4, free)
+python 27_build_sft_data.py          # → outputs/sft/: upload this folder to Kaggle as a dataset
+# on Kaggle: open kaggle/sft_kaggle.ipynb (GPU T4 x2, Internet on), "Save & Run All"; download sft_results.zip
+unzip -o sft_results.zip -d outputs/sft_results && cp outputs/sft_results/gen/generations_*.parquet outputs/data/
+for m in qwen2.5-coder-1.5b-sft qwen2.5-coder-1.5b-base; do for s in test promptdev; do python 18_execute_and_score.py --provider local --model $m --set $s; done; python 19_analysis.py --provider local --model $m; done
+python 26_compare_models.py
+
+# Miss analysis of the level-1 schema (train out-of-fold; add --split dev to check on dev)
+python 30_miss_analysis.py
+
 # The charts in this README
 python make_readme_figures.py
 ```
@@ -261,6 +360,10 @@ Every script prints its tables and explanations as it runs and saves plots to `o
 | 16–19 | `16_build_prompts.py`, `17_generate_sql.py`, `18_execute_and_score.py`, `19_analysis.py` | Level 2: prompts, LLM calls (cached, rate-limited), execution scoring, analysis with CIs |
 | 20–21 | `20_embed_features.py`, `21_embed_compare.py` | Embedding features and their test with the rule fixed in advance |
 | 26 | `26_compare_models.py` | Every model × schema on the same questions: accuracy, tokens, cost, paired tests |
+| 27 | `27_build_sft_data.py` | Fine-tuning data from BIRD train: 70% pruned (out-of-fold ranker) / 30% full prompts, broken gold SQL dropped, held-out validation databases |
+| 28 | `28_sft_train.py` | LoRA fine-tuning on Kaggle (2 × T4): loss on SQL tokens only, loss curves, sample generations |
+| 29 | `29_sft_generate.py` | Greedy generation for all dev prompts (base and fine-tuned), sharded over 2 GPUs, in step 18's format |
+| 30 | `30_miss_analysis.py` | Why the final schema misses columns: rank, role, table, signal, and which fix targets how many |
 
 ### Code layout
 
@@ -272,6 +375,9 @@ value_index.py          distinct values per column (cached), phrase / quote / nu
 ranker.py               cross-validated LightGBM training (shared by steps 09, 11, 12, 15, 21)
 schema_select.py        foreign-key graph and join paths: ranked columns → final schema
 llm_client.py           LLM providers, disk cache, rate limits, retries, reasoning-model settings, prices
+                        (--provider local scores answers generated elsewhere, e.g. on Kaggle)
+prompt_builder.py       the prompt format (shared by steps 16 and 27, so training and test prompts match)
+kaggle/sft_kaggle.ipynb the Kaggle notebook for steps 28-29
 make_readme_figures.py  the charts in this README
 show_question.py        every candidate row of one question, for debugging
 export_train_bundle.py  builds the small BIRD-train bundle (Colab / cluster)

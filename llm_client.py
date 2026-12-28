@@ -153,9 +153,13 @@ def get_provider(name: str, model: str | None = None, effort: str | None = None)
                         rpm=int(os.environ.get("COMPAT_RPM", 30)), tpm=None, workers=2,
                         price_in=float(os.environ.get("PRICE_IN_PER_M", 0)),
                         price_out=float(os.environ.get("PRICE_OUT_PER_M", 0)))
+    if name == "local":                                 # answers generated elsewhere (Kaggle, step 29): scoring only
+        if not model:
+            raise SystemExit("--provider local needs --model <name used in step 29>, e.g. qwen2.5-coder-1.5b-sft")
+        return Provider("local", model, workers=1)
     if name in TEST_PROVIDERS:
         return Provider(name, "test", workers=8)
-    raise SystemExit(f"Unknown provider {name!r}: azure | ollama | openai_compat | gold | gold-if-covered")
+    raise SystemExit(f"Unknown provider {name!r}: azure | ollama | openai_compat | local | gold | gold-if-covered")
 
 
 # ---------------------------------------------------------------------------

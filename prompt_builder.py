@@ -1,8 +1,8 @@
 """
 prompt_builder.py — the level-2 prompt, as a reusable module.
 
-The same text step 16 writes for BIRD dev (copied from it unchanged, and checked byte for byte
-against prompts_dev.parquet by step 24), so prompts for other datasets are written identically:
+The same text step 16 writes for BIRD dev (copied from it unchanged, and checked against
+prompts_dev.parquet by step 27), so the fine-tuning prompts for BIRD train are written identically:
 a system line, the schema as CREATE TABLE statements with a comment per column (description,
 value notes, 3 example values), optional external knowledge, the question, and the v2 rules.
 """

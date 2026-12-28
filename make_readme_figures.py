@@ -2,7 +2,8 @@
 make_readme_figures.py — the charts in README.md, rebuilt from the saved run outputs.
 
 Needs: outputs/data/test_scores_dev.parquet, labels_dev.parquet (steps 03, 15),
-       prompts_dev.parquet (16), scored_azure-*_dev_{promptdev,test}.parquet (18) for both models.
+       prompts_dev.parquet (16), scored_azure-*_dev_{promptdev,test}.parquet (18) for both models,
+       and for the loss curve outputs/sft_results/lora/train_log.csv (unzip sft_results.zip from Kaggle, step 28).
 Writes: images/*.png
 
 Run:  python make_readme_figures.py
@@ -187,3 +188,51 @@ ax.set_ylabel("coverage gain (points)")
 ax.set_title("Embedding features (bge-small): gain over the 58-feature ranker, BIRD train out-of-fold")
 ax.grid(axis="x", visible=False)
 save(fig, "embedding_ablation")
+
+# ---------------------------------------------------------------------------
+# 6. Fine-tuning (steps 27-29): execution accuracy of four models under three schemas, BIRD dev (1,534 questions).
+#    Values from 26_compare_models.py / scored_*_dev_{promptdev,test}.parquet (full dev = both sets).
+EX = {  # model: (full, ours k=15, oracle)
+    "Qwen2.5-Coder-1.5B\nbase": (26.1, 27.1, 34.7),
+    "Qwen2.5-Coder-1.5B\n+ LoRA SFT (ours)": (43.8, 45.6, 53.7),
+    "gpt-4.1-mini": (60.0, 57.8, 67.9),
+    "Qwen3-Coder-30B-A3B": (62.8, 61.0, 71.2),
+}
+fig, ax = plt.subplots(figsize=(8.2, 4.2))
+xs = np.arange(len(EX))
+for j, (lab, color) in enumerate([("full schema (3,423 tokens)", GREY), ("ours, k = 15 (1,012 tokens)", BLUE),
+                                  ("oracle schema (453 tokens)", AQUA)]):
+    vals = [v[j] for v in EX.values()]
+    ax.bar(xs + (j - 1) * 0.26, vals, width=0.24, color=color, label=lab)
+    for x, v in zip(xs, vals):
+        ax.annotate(f"{v:.1f}", (x + (j - 1) * 0.26, v), xytext=(0, 2), textcoords="offset points", ha="center",
+                    fontsize=8, color=INK)
+ax.annotate("LoRA fine-tuning:\n+17.7 (full) / +18.6 (ours)", (0.5, 62), ha="center", fontsize=9, color=ORANGE,
+            fontweight="bold")
+ax.set_xticks(xs)
+ax.set_xticklabels(list(EX))
+ax.set_ylabel("execution accuracy (%)")
+ax.set_ylim(0, 80)
+ax.legend(loc="upper left", fontsize=8.5, ncol=3)
+ax.set_title("Fine-tuning a 1.5B model with LoRA: +18 points; for the small model, pruning helps (+1.8)")
+ax.grid(axis="x", visible=False)
+save(fig, "finetune_accuracy")
+
+# 7. Fine-tuning loss (step 28 log; the curve is skipped if outputs/sft_results/ isn't there)
+log_path = config.ROOT / "outputs" / "sft_results" / "lora" / "train_log.csv"
+if log_path.exists():
+    log = pd.read_csv(log_path)
+    tr, va = log.dropna(subset=["train_loss"]), log.dropna(subset=["val_loss"])
+    fig, ax = plt.subplots(figsize=(7.5, 3.6))
+    ax.plot(tr.step, tr.train_loss, color=BLUE, lw=1.5, alpha=0.85, label="train (BIRD train, 64 databases)")
+    ax.plot(va.step, va.val_loss, color=ORANGE, lw=2, marker="o", ms=6, mec="white", mew=1.5,
+            label="validation (5 held-out train databases)")
+    for s, v in zip(va.step, va.val_loss):
+        ax.annotate(f"{v:.3f}", (s, v), xytext=(0, 8), textcoords="offset points", ha="center", fontsize=8.5)
+    ax.set_xlabel("optimizer step (32 examples each, 1 epoch)")
+    ax.set_ylabel("cross-entropy per SQL token")
+    ax.set_title("LoRA fine-tuning of Qwen2.5-Coder-1.5B on 2 × T4 (160 min)")
+    ax.legend(fontsize=8.5)
+    save(fig, "finetune_loss")
+else:
+    print(f"skipped finetune_loss: {log_path} not found (unzip sft_results.zip -d outputs/sft_results)")

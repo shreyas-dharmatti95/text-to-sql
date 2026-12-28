@@ -12,3 +12,4 @@ openai>=1.40
 python-dotenv>=1.0
 tiktoken>=0.7
 sentence-transformers>=3.0   # step 20 only
+# steps 28-29 run on Kaggle (2 x T4), not on the Mac: torch, transformers>=4.45, peft>=0.12, accelerate
